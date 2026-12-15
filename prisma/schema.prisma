@@ -16,24 +16,33 @@ model User {
   password  String
   role      String   @default("ADMIN")
   createdAt DateTime @default(now())
-  
+
   mutasi    Mutasi[]
 }
 
-// 2. Tabel Inventory Barang (Sesuai Flowchart Klaten)
+// 2. Tabel Inventory Barang (Sesuai Flowchart Klaten + Field BARANG SAB)
 model Barang {
-  id           String   @id @default(uuid())
-  idBarang     String   @unique // Contoh: STLKT/6.5/HP/001
-  nama         String
-  kategori     String   // Barang Habis Pakai, Spare Part, Alat Kerja
-  lokasi       String   // KABINET 1 / RAK 3
-  jumlahAwal   Int
-  satuan       String   // KALENG, BATANG, UNIT
-  jumlahAkhir  Int
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id                String   @id @default(cuid())
+  idBarang          String   @unique // Contoh: STLKT/6.5/HP/001 atau kode Material SAP
+  nama              String
+  kategori          String   // Barang Habis Pakai, Spare Part / Suku Cadang, Alat Kerja, BARANG SAB
+  lokasi            String   // KABINET 1 / RAK 3 atau SLoc
+  jumlahAwal        Int
+  jumlahAkhir       Int
+  satuan            String   // KALENG, BATANG, UNIT, UN
 
-  mutasi       Mutasi[]
+  // Kolom tambahan khusus kategori BARANG SAB (opsional)
+  sl                String?
+  valueUnrestricted Float?
+  crcy              String?  @default("IDR")
+  sloc              String?
+  plnt              String?
+  mtyp              String?
+  transitTransf     Int?     @default(0)
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  mutasi            Mutasi[]
 }
 
 // 3. Tabel Catatan Mutasi / Penggunaan Barang
