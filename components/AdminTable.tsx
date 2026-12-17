@@ -6,6 +6,7 @@ import {
   getInventory,
   addBarang,
   updateBarang,
+  importBarangSab,
   recordUsage,
   deleteBarang,
   restockBarang,
@@ -22,6 +23,34 @@ function generateShortItemCode() {
   return `STL-${suffix}`;
 }
 
+function parseNumberLoose(raw?: string) {
+  if (!raw) return 0;
+  const cleaned = raw.trim().replace(/\s+/g, '');
+  if (!cleaned) return 0;
+  if (/^\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+    return Number(cleaned.replace(/\./g, ''));
+  }
+  return Number(cleaned.replace(/,/g, '.')) || 0;
+}
+
+function formatRupiahNumber(val?: number | null) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return '-';
+  return Number(val).toLocaleString('id-ID', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+}
+
+const emptySabFields = {
+  sl: '',
+  valueUnrestricted: 0,
+  crcy: 'IDR',
+  sloc: 'S051',
+  plnt: 'B060',
+  mtyp: 'YSP',
+  transitTransf: 0,
+};
+
 export default function AdminTable() {
   const searchParams = useSearchParams();
   const tabFromUrl = searchParams.get('tab');
@@ -35,6 +64,10 @@ export default function AdminTable() {
 
   // Modals
   const [isInputModalOpen, setIsInputModalOpen] = useState(false);
+  const [isImportSabOpen, setIsImportSabOpen] = useState(false);
+  const [importText, setImportText] = useState('');
+  const [importing, setImporting] = useState(false);
+
   const [editItem, setEditItem] = useState<any>(null);
   const [usageItem, setUsageItem] = useState<any>(null);
   const [restockItem, setRestockItem] = useState<any>(null);
@@ -57,6 +90,7 @@ export default function AdminTable() {
     lokasi: '',
     jumlahAwal: 1,
     satuan: 'UNIT',
+    ...emptySabFields,
   });
 
   const [editForm, setEditForm] = useState({
@@ -66,6 +100,7 @@ export default function AdminTable() {
     kategori: 'Barang Habis Pakai',
     lokasi: '',
     satuan: 'UNIT',
+    ...emptySabFields,
   });
 
   const [toast, setToast] = useState<{ show: boolean; msg: string; type: 'success' | 'danger' } | null>(null);
@@ -92,7 +127,6 @@ export default function AdminTable() {
     fetchData();
   }, []);
 
-  // Tutup dropdown aksi kalau klik di luar
   useEffect(() => {
     const handleOutsideClick = () => setOpenActionRowId(null);
     if (openActionRowId) {
@@ -101,14 +135,18 @@ export default function AdminTable() {
     }
   }, [openActionRowId]);
 
+  const isSabMode = activeTab === 'BARANG SAB';
+
   const openAddModal = () => {
+    const defaultCategory = activeTab !== 'Semua' ? activeTab : 'Barang Habis Pakai';
     setNewItem({
       nama: '',
-      idBarang: generateShortItemCode(),
-      kategori: activeTab !== 'Semua' ? activeTab : 'Barang Habis Pakai',
-      lokasi: '',
+      idBarang: defaultCategory === 'BARANG SAB' ? '' : generateShortItemCode(),
+      kategori: defaultCategory,
+      lokasi: defaultCategory === 'BARANG SAB' ? 'S051' : '',
       jumlahAwal: 1,
-      satuan: 'UNIT',
+      satuan: defaultCategory === 'BARANG SAB' ? 'UN' : 'UNIT',
+      ...emptySabFields,
     });
     setIsInputModalOpen(true);
   };
@@ -123,6 +161,13 @@ export default function AdminTable() {
       kategori: item.kategori,
       lokasi: item.lokasi || '',
       satuan: item.satuan || 'UNIT',
+      sl: item.sl || '',
+      valueUnrestricted: Number(item.valueUnrestricted) || 0,
+      crcy: item.crcy || 'IDR',
+      sloc: item.sloc || 'S051',
+      plnt: item.plnt || 'B060',
+      mtyp: item.mtyp || 'YSP',
+      transitTransf: Number(item.transitTransf) || 0,
     });
   };
 
@@ -130,9 +175,16 @@ export default function AdminTable() {
     const matchesTab = activeTab === 'Semua' || item.kategori === activeTab;
     const matchesSearch =
       item.nama.toLowerCase().includes(search.toLowerCase()) ||
-      item.idBarang.toLowerCase().includes(search.toLowerCase());
+      item.idBarang.toLowerCase().includes(search.toLowerCase()) ||
+      (item.sloc || '').toLowerCase().includes(search.toLowerCase()) ||
+      (item.plnt || '').toLowerCase().includes(search.toLowerCase());
     return matchesTab && matchesSearch;
   });
+
+  const totalSabValue = filteredData.reduce(
+    (sum, item) => sum + (Number(item.valueUnrestricted) || 0),
+    0
+  );
 
   const resetForm = () => {
     setQty(1);
@@ -148,9 +200,12 @@ export default function AdminTable() {
 
   const handleAddBarang = async (e: React.FormEvent) => {
     e.preventDefault();
+    const currentUserId =
+      typeof window !== 'undefined' ? localStorage.getItem('user_id') || undefined : undefined;
     const payload = {
       ...newItem,
       idBarang: (newItem.idBarang || generateShortItemCode()).trim().toUpperCase(),
+      userId: currentUserId,
     };
     const res = await addBarang(payload);
     if (res.success) {
@@ -163,6 +218,7 @@ export default function AdminTable() {
         lokasi: '',
         jumlahAwal: 1,
         satuan: 'UNIT',
+        ...emptySabFields,
       });
       fetchData();
     } else {
@@ -179,6 +235,53 @@ export default function AdminTable() {
       fetchData();
     } else {
       showToast(res.error || 'Gagal mengedit barang!', 'danger');
+    }
+  };
+
+  const handleImportSab = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const lines = importText
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    const parsed = lines.map((line) => {
+      const cols = line.includes('\t')
+        ? line.split('\t').map((c) => c.trim())
+        : line.split(';').length > 2
+        ? line.split(';').map((c) => c.trim())
+        : line.split(',').map((c) => c.trim());
+
+      return {
+        idBarang: cols[0] || '',
+        nama: cols[1] || '',
+        sl: cols[2] || '',
+        satuan: cols[3] || 'UN',
+        jumlahAwal: parseNumberLoose(cols[4]),
+        valueUnrestricted: parseNumberLoose(cols[5]),
+        crcy: cols[6] || 'IDR',
+        sloc: cols[7] || 'S051',
+        plnt: cols[8] || 'B060',
+        mtyp: cols[9] || 'YSP',
+        transitTransf: parseNumberLoose(cols[10]),
+      };
+    });
+
+    setImporting(true);
+    const currentUserId =
+      typeof window !== 'undefined' ? localStorage.getItem('user_id') || undefined : undefined;
+    const res = await importBarangSab(parsed, currentUserId);
+    setImporting(false);
+
+    if (res.success) {
+      showToast(
+        `Import selesai: ${res.inserted} masuk${res.skipped ? `, ${res.skipped} dilewati` : ''}!`
+      );
+      setImportText('');
+      setIsImportSabOpen(false);
+      fetchData();
+    } else {
+      showToast(res.error || 'Gagal import data!', 'danger');
     }
   };
 
@@ -248,7 +351,114 @@ export default function AdminTable() {
     }
   };
 
-  const categories = ['Semua', 'Barang Habis Pakai', 'Spare Part / Suku Cadang', 'Alat Kerja'];
+  const categories = [
+    'Semua',
+    'Barang Habis Pakai',
+    'Spare Part / Suku Cadang',
+    'Alat Kerja',
+    'BARANG SAB',
+  ];
+
+  const renderActionCell = (item: any) => {
+    const isRowMenuOpen = openActionRowId === item.id;
+    return (
+      <td className="px-4 py-3 relative text-center" onClick={(e) => e.stopPropagation()}>
+        <button
+          type="button"
+          onClick={() => setOpenActionRowId(isRowMenuOpen ? null : item.id)}
+          className="inline-flex items-center gap-2 bg-[#2D2A70] hover:bg-[#3e3a94] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors shadow-sm"
+        >
+          <span>Aksi</span>
+          <svg
+            className={`w-3.5 h-3.5 transition-transform ${isRowMenuOpen ? 'rotate-180' : ''}`}
+            fill="none"
+            viewBox="0 0 24 24"
+            stroke="currentColor"
+          >
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" />
+          </svg>
+        </button>
+
+        {isRowMenuOpen && (
+          <div className="absolute right-6 mt-1.5 w-44 bg-white border border-slate-200 rounded-2xl shadow-xl z-40 py-1.5 text-left animate-in fade-in zoom-in-95 duration-150">
+            <button
+              type="button"
+              onClick={() => openEditModal(item)}
+              className="w-full px-4 py-2 text-xs font-bold text-amber-700 hover:bg-amber-50 flex items-center gap-2"
+            >
+              <span>✎</span>
+              <span>Edit Data</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpenActionRowId(null);
+                setRestockItem(item);
+              }}
+              className="w-full px-4 py-2 text-xs font-bold text-blue-700 hover:bg-blue-50 flex items-center gap-2"
+            >
+              <span>+</span>
+              <span>Tambah Stok</span>
+            </button>
+
+            {item.kategori === 'Alat Kerja' ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenActionRowId(null);
+                    setBorrowItem(item);
+                  }}
+                  className="w-full px-4 py-2 text-xs font-bold text-purple-700 hover:bg-purple-50 flex items-center gap-2"
+                >
+                  <span>↗</span>
+                  <span>Pinjam Alat</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenActionRowId(null);
+                    setReturnItem(item);
+                  }}
+                  className="w-full px-4 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50 flex items-center gap-2"
+                >
+                  <span>↙</span>
+                  <span>Kembalikan</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenActionRowId(null);
+                  setUsageItem(item);
+                }}
+                className="w-full px-4 py-2 text-xs font-bold text-[#F36F21] hover:bg-orange-50 flex items-center gap-2"
+              >
+                <span>−</span>
+                <span>Pakai Barang</span>
+              </button>
+            )}
+
+            <div className="my-1 border-t border-slate-100" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpenActionRowId(null);
+                setDeleteTarget({ id: item.id, nama: item.nama });
+              }}
+              className="w-full px-4 py-2 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2"
+            >
+              <span>✕</span>
+              <span>Hapus Barang</span>
+            </button>
+          </div>
+        )}
+      </td>
+    );
+  };
 
   return (
     <div className="space-y-6 relative">
@@ -270,7 +480,7 @@ export default function AdminTable() {
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Cari nama barang atau ID..."
+          placeholder="Cari nama, material, ID, SLoc..."
           className="w-full sm:max-w-xs px-4 py-2.5 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-[#2D2A70] focus:outline-none"
         />
 
@@ -317,157 +527,160 @@ export default function AdminTable() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={openAddModal}
-          className="bg-[#F36F21] hover:bg-[#d85e18] text-white px-5 py-2.5 rounded-xl font-bold text-sm whitespace-nowrap shadow-sm transition-colors"
-        >
-          + Barang Baru
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {isSabMode && (
+            <button
+              type="button"
+              onClick={() => setIsImportSabOpen(true)}
+              className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2.5 rounded-xl font-bold text-sm whitespace-nowrap shadow-sm transition-colors"
+            >
+              Import SAB
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openAddModal}
+            className="bg-[#F36F21] hover:bg-[#d85e18] text-white px-5 py-2.5 rounded-xl font-bold text-sm whitespace-nowrap shadow-sm transition-colors"
+          >
+            + Barang Baru
+          </button>
+        </div>
       </div>
 
-      {/* Tabel Inventori */}
-      <div className="bg-white rounded-2xl border border-slate-200 overflow-visible shadow-sm">
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm text-left min-w-[820px]">
-            <thead className="bg-[#2D2A70] text-white font-semibold text-xs uppercase text-center">
-              <tr>
-                <th className="px-4 py-4">No</th>
-                <th className="px-4 py-4 text-left">Nama Bahan / Alat</th>
-                <th className="px-4 py-4">ID Barang</th>
-                <th className="px-4 py-4">Kategori</th>
-                <th className="px-4 py-4 bg-emerald-900">Stok Akhir</th>
-                <th className="px-4 py-4 bg-slate-900">Aksi Inventory</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y text-center">
-              {loading ? (
+      {/* Tabel Inventori: Mode Khusus BARANG SAB vs Tabel Standar */}
+      {isSabMode ? (
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-visible shadow-sm">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left min-w-[1150px]">
+              <thead className="bg-[#2D2A70] text-white font-semibold uppercase text-center">
                 <tr>
-                  <td colSpan={6} className="py-8 text-slate-400 font-bold">
-                    Memuat data inventori...
-                  </td>
+                  <th className="px-3 py-3.5 text-left">Material</th>
+                  <th className="px-3 py-3.5 text-left">Material Description</th>
+                  <th className="px-2.5 py-3.5">SL</th>
+                  <th className="px-2.5 py-3.5">BUn</th>
+                  <th className="px-3 py-3.5 bg-emerald-900">Unrestricted</th>
+                  <th className="px-3 py-3.5">Value Unrestricted</th>
+                  <th className="px-2.5 py-3.5">Crcy</th>
+                  <th className="px-2.5 py-3.5">SLoc</th>
+                  <th className="px-2.5 py-3.5">Plnt</th>
+                  <th className="px-2.5 py-3.5">MTyp</th>
+                  <th className="px-3 py-3.5">Transit/Transf.</th>
+                  <th className="px-3 py-3.5 bg-slate-900">Aksi</th>
                 </tr>
-              ) : filteredData.length === 0 ? (
+              </thead>
+              <tbody className="divide-y">
+                {loading ? (
+                  <tr>
+                    <td colSpan={12} className="py-8 text-center text-slate-400 font-bold">
+                      Memuat data BARANG SAB...
+                    </td>
+                  </tr>
+                ) : filteredData.length === 0 ? (
+                  <tr>
+                    <td colSpan={12} className="py-8 text-center text-slate-400 font-bold">
+                      Belum ada data pada kategori BARANG SAB.
+                    </td>
+                  </tr>
+                ) : (
+                  <>
+                    {filteredData.map((item) => (
+                      <tr key={item.id} className="hover:bg-slate-50">
+                        <td className="px-3 py-2.5 font-mono font-bold text-blue-700 whitespace-nowrap">
+                          {item.idBarang}
+                        </td>
+                        <td className="px-3 py-2.5 font-bold text-slate-800">{item.nama}</td>
+                        <td className="px-2.5 py-2.5 text-center text-slate-600">{item.sl || ''}</td>
+                        <td className="px-2.5 py-2.5 text-center font-semibold text-slate-700">
+                          {item.satuan}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-black text-emerald-700">
+                          {formatRupiahNumber(item.jumlahAkhir)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-800">
+                          {formatRupiahNumber(item.valueUnrestricted)}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-center font-semibold text-slate-600">
+                          {item.crcy || 'IDR'}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-center font-mono text-slate-700">
+                          {item.sloc || item.lokasi || '-'}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-center font-mono text-slate-700">
+                          {item.plnt || '-'}
+                        </td>
+                        <td className="px-2.5 py-2.5 text-center font-mono text-slate-700">
+                          {item.mtyp || '-'}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-mono text-slate-700">
+                          {formatRupiahNumber(item.transitTransf ?? 0)}
+                        </td>
+                        {renderActionCell(item)}
+                      </tr>
+                    ))}
+                    <tr className="bg-amber-50/90 font-black text-slate-900 border-t-2 border-slate-300">
+                      <td colSpan={5} className="px-3 py-3 text-xs uppercase tracking-wider">
+                        Total Value Unrestricted ({filteredData.length} Item)
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-sm text-[#2D2A70]">
+                        {formatRupiahNumber(totalSabValue)}
+                      </td>
+                      <td className="px-2.5 py-3 text-center">IDR</td>
+                      <td colSpan={5} />
+                    </tr>
+                  </>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="bg-white rounded-2xl border border-slate-200 overflow-visible shadow-sm">
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left min-w-[820px]">
+              <thead className="bg-[#2D2A70] text-white font-semibold text-xs uppercase text-center">
                 <tr>
-                  <td colSpan={6} className="py-8 text-slate-400 font-bold">
-                    Tidak ada barang di kategori &ldquo;{activeTab}&rdquo;.
-                  </td>
+                  <th className="px-4 py-4">No</th>
+                  <th className="px-4 py-4 text-left">Nama Bahan / Alat</th>
+                  <th className="px-4 py-4">ID Barang</th>
+                  <th className="px-4 py-4">Kategori</th>
+                  <th className="px-4 py-4 bg-emerald-900">Stok Akhir</th>
+                  <th className="px-4 py-4 bg-slate-900">Aksi Inventory</th>
                 </tr>
-              ) : (
-                filteredData.map((item, index) => {
-                  const isRowMenuOpen = openActionRowId === item.id;
-                  return (
+              </thead>
+              <tbody className="divide-y text-center">
+                {loading ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-slate-400 font-bold">
+                      Memuat data inventori...
+                    </td>
+                  </tr>
+                ) : filteredData.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 text-slate-400 font-bold">
+                      Tidak ada barang di kategori &ldquo;{activeTab}&rdquo;.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredData.map((item, index) => (
                     <tr key={item.id} className="hover:bg-slate-50">
                       <td className="px-4 py-3">{index + 1}</td>
                       <td className="px-4 py-3 text-left font-bold text-slate-800">{item.nama}</td>
-                      <td className="px-4 py-3 font-mono text-blue-600 font-bold text-xs">{item.idBarang}</td>
+                      <td className="px-4 py-3 font-mono text-blue-600 font-bold text-xs">
+                        {item.idBarang}
+                      </td>
                       <td className="px-4 py-3 text-xs font-medium text-slate-600">{item.kategori}</td>
                       <td className="px-4 py-3 font-black text-emerald-700">
                         {item.jumlahAkhir} {item.satuan}
                       </td>
-                      <td className="px-4 py-3 relative" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => setOpenActionRowId(isRowMenuOpen ? null : item.id)}
-                          className="inline-flex items-center gap-2 bg-[#2D2A70] hover:bg-[#3e3a94] text-white px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors shadow-sm"
-                        >
-                          <span>Aksi</span>
-                          <svg
-                            className={`w-3.5 h-3.5 transition-transform ${isRowMenuOpen ? 'rotate-180' : ''}`}
-                            fill="none"
-                            viewBox="0 0 24 24"
-                            stroke="currentColor"
-                          >
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M19 9l-7 7-7-7" />
-                          </svg>
-                        </button>
-
-                        {isRowMenuOpen && (
-                          <div className="absolute right-6 mt-1.5 w-44 bg-white border border-slate-200 rounded-2xl shadow-xl z-40 py-1.5 text-left animate-in fade-in zoom-in-95 duration-150">
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(item)}
-                              className="w-full px-4 py-2 text-xs font-bold text-amber-700 hover:bg-amber-50 flex items-center gap-2"
-                            >
-                              <span>✎</span>
-                              <span>Edit Data</span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenActionRowId(null);
-                                setRestockItem(item);
-                              }}
-                              className="w-full px-4 py-2 text-xs font-bold text-blue-700 hover:bg-blue-50 flex items-center gap-2"
-                            >
-                              <span>+</span>
-                              <span>Tambah Stok</span>
-                            </button>
-
-                            {item.kategori === 'Alat Kerja' ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenActionRowId(null);
-                                    setBorrowItem(item);
-                                  }}
-                                  className="w-full px-4 py-2 text-xs font-bold text-purple-700 hover:bg-purple-50 flex items-center gap-2"
-                                >
-                                  <span>↗</span>
-                                  <span>Pinjam Alat</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenActionRowId(null);
-                                    setReturnItem(item);
-                                  }}
-                                  className="w-full px-4 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-50 flex items-center gap-2"
-                                >
-                                  <span>↙</span>
-                                  <span>Kembalikan</span>
-                                </button>
-                              </>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenActionRowId(null);
-                                  setUsageItem(item);
-                                }}
-                                className="w-full px-4 py-2 text-xs font-bold text-[#F36F21] hover:bg-orange-50 flex items-center gap-2"
-                              >
-                                <span>−</span>
-                                <span>Pakai Barang</span>
-                              </button>
-                            )}
-
-                            <div className="my-1 border-t border-slate-100" />
-
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenActionRowId(null);
-                                setDeleteTarget({ id: item.id, nama: item.nama });
-                              }}
-                              className="w-full px-4 py-2 text-xs font-bold text-red-600 hover:bg-red-50 flex items-center gap-2"
-                            >
-                              <span>✕</span>
-                              <span>Hapus Barang</span>
-                            </button>
-                          </div>
-                        )}
-                      </td>
+                      {renderActionCell(item)}
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Modal Universal Action (Pinjam/Kembali/Pakai/Restock) */}
       {(usageItem || restockItem || borrowItem || returnItem) && (
@@ -589,17 +802,43 @@ export default function AdminTable() {
         </div>
       )}
 
-      {/* Modal Input Barang (ID Barang Auto-Generate Singkat) */}
+      {/* Modal Input Barang */}
       {isInputModalOpen && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white p-6 rounded-2xl w-full max-w-md shadow-2xl">
+          <div className="bg-white p-6 rounded-2xl w-full max-w-lg shadow-2xl max-h-[90vh] overflow-y-auto">
             <h2 className="font-bold text-slate-800 mb-4">Input Barang Baru</h2>
             <form onSubmit={handleAddBarang} className="space-y-3 text-sm">
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Nama Barang</label>
+                <label className="block text-xs font-bold text-slate-600 mb-1">Kategori</label>
+                <select
+                  value={newItem.kategori}
+                  className="w-full border p-2.5 rounded-xl"
+                  onChange={(e) =>
+                    setNewItem({
+                      ...newItem,
+                      kategori: e.target.value,
+                      satuan: e.target.value === 'BARANG SAB' ? 'UN' : newItem.satuan,
+                    })
+                  }
+                >
+                  <option>Barang Habis Pakai</option>
+                  <option>Spare Part / Suku Cadang</option>
+                  <option>Alat Kerja</option>
+                  <option>BARANG SAB</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  {newItem.kategori === 'BARANG SAB' ? 'Material Description' : 'Nama Barang'}
+                </label>
                 <input
                   required
-                  placeholder="Nama Barang"
+                  placeholder={
+                    newItem.kategori === 'BARANG SAB'
+                      ? 'Cth: SENSOR ZK24-2'
+                      : 'Nama Barang'
+                  }
                   value={newItem.nama}
                   className="w-full border p-2.5 rounded-xl"
                   onChange={(e) => setNewItem({ ...newItem, nama: e.target.value })}
@@ -608,13 +847,15 @@ export default function AdminTable() {
 
               <div>
                 <label className="block text-xs font-bold text-slate-600 mb-1">
-                  ID Barang (Otomatis Unik)
+                  {newItem.kategori === 'BARANG SAB'
+                    ? 'Material (Kode Unik)'
+                    : 'ID Barang (Otomatis Unik)'}
                 </label>
                 <div className="flex gap-2">
                   <input
                     required
                     value={newItem.idBarang}
-                    placeholder="STL-XXXX"
+                    placeholder={newItem.kategori === 'BARANG SAB' ? 'Cth: 110005446' : 'STL-XXXX'}
                     className="w-full border p-2.5 rounded-xl font-mono uppercase font-bold text-blue-700"
                     onChange={(e) =>
                       setNewItem({ ...newItem, idBarang: e.target.value.toUpperCase() })
@@ -633,55 +874,160 @@ export default function AdminTable() {
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Kategori</label>
-                <select
-                  value={newItem.kategori}
-                  className="w-full border p-2.5 rounded-xl"
-                  onChange={(e) => setNewItem({ ...newItem, kategori: e.target.value })}
-                >
-                  <option>Barang Habis Pakai</option>
-                  <option>Spare Part / Suku Cadang</option>
-                  <option>Alat Kerja</option>
-                </select>
-              </div>
+              {newItem.kategori === 'BARANG SAB' ? (
+                <>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">SL</label>
+                      <input
+                        value={newItem.sl}
+                        placeholder="Opsional"
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) => setNewItem({ ...newItem, sl: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">BUn</label>
+                      <input
+                        required
+                        value={newItem.satuan}
+                        placeholder="UN / SET / PC"
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setNewItem({ ...newItem, satuan: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">
+                        Unrestricted
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        required
+                        value={newItem.jumlahAwal}
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) =>
+                          setNewItem({ ...newItem, jumlahAwal: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Lokasi Rak</label>
-                <input
-                  required
-                  placeholder="Lokasi Rak"
-                  value={newItem.lokasi}
-                  className="w-full border p-2.5 rounded-xl"
-                  onChange={(e) => setNewItem({ ...newItem, lokasi: e.target.value })}
-                />
-              </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">
+                        Value Unrestricted
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={newItem.valueUnrestricted}
+                        placeholder="58222000"
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) =>
+                          setNewItem({
+                            ...newItem,
+                            valueUnrestricted: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">Crcy</label>
+                      <input
+                        value={newItem.crcy}
+                        placeholder="IDR"
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setNewItem({ ...newItem, crcy: e.target.value })}
+                      />
+                    </div>
+                  </div>
 
-              <div className="flex gap-2">
-                <div className="w-1/2">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">Jumlah Awal</label>
-                  <input
-                    type="number"
-                    min="1"
-                    required
-                    value={newItem.jumlahAwal}
-                    className="w-full border p-2.5 rounded-xl"
-                    onChange={(e) =>
-                      setNewItem({ ...newItem, jumlahAwal: Number(e.target.value) })
-                    }
-                  />
-                </div>
-                <div className="w-1/2">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">Satuan</label>
-                  <input
-                    required
-                    placeholder="UNIT/PCS/m"
-                    value={newItem.satuan}
-                    className="w-full border p-2.5 rounded-xl uppercase"
-                    onChange={(e) => setNewItem({ ...newItem, satuan: e.target.value })}
-                  />
-                </div>
-              </div>
+                  <div className="grid grid-cols-4 gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">SLoc</label>
+                      <input
+                        value={newItem.sloc}
+                        placeholder="S051"
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setNewItem({ ...newItem, sloc: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">Plnt</label>
+                      <input
+                        value={newItem.plnt}
+                        placeholder="B060"
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setNewItem({ ...newItem, plnt: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">MTyp</label>
+                      <input
+                        value={newItem.mtyp}
+                        placeholder="YSP"
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setNewItem({ ...newItem, mtyp: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">
+                        Transit/Trf
+                      </label>
+                      <input
+                        type="number"
+                        value={newItem.transitTransf}
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) =>
+                          setNewItem({ ...newItem, transitTransf: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Lokasi Rak</label>
+                    <input
+                      required
+                      placeholder="Lokasi Rak"
+                      value={newItem.lokasi}
+                      className="w-full border p-2.5 rounded-xl"
+                      onChange={(e) => setNewItem({ ...newItem, lokasi: e.target.value })}
+                    />
+                  </div>
+
+                  <div className="flex gap-2">
+                    <div className="w-1/2">
+                      <label className="block text-xs font-bold text-slate-600 mb-1">
+                        Jumlah Awal
+                      </label>
+                      <input
+                        type="number"
+                        min="1"
+                        required
+                        value={newItem.jumlahAwal}
+                        className="w-full border p-2.5 rounded-xl"
+                        onChange={(e) =>
+                          setNewItem({ ...newItem, jumlahAwal: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                    <div className="w-1/2">
+                      <label className="block text-xs font-bold text-slate-600 mb-1">Satuan</label>
+                      <input
+                        required
+                        placeholder="UNIT/PCS/m"
+                        value={newItem.satuan}
+                        className="w-full border p-2.5 rounded-xl uppercase"
+                        onChange={(e) => setNewItem({ ...newItem, satuan: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
 
               <div className="flex justify-end gap-2 mt-4 pt-2">
                 <button
@@ -703,14 +1049,56 @@ export default function AdminTable() {
         </div>
       )}
 
+      {/* Modal Import Cepat BARANG SAB */}
+      {isImportSabOpen && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+          <div className="bg-white p-6 rounded-2xl w-full max-w-2xl shadow-2xl">
+            <h2 className="font-bold text-slate-800 mb-1">Import Cepat Data BARANG SAB</h2>
+            <p className="text-xs text-slate-500 mb-3">
+              Copy-paste baris data dari Excel/SAP (1 baris = 1 item). Urutan kolom: Material,
+              Material Description, SL, BUn, Unrestricted, Value Unrestricted, Crcy, SLoc, Plnt,
+              MTyp, Transit/Transf.
+            </p>
+            <form onSubmit={handleImportSab} className="space-y-3">
+              <textarea
+                rows={7}
+                required
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+                placeholder={'110005446\tSENSOR ZK24-2\t\tUn\t2\t58.222.000\tIDR\tS051\tB060\tYSP\t0'}
+                className="w-full border p-3 rounded-xl text-xs font-mono"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsImportSabOpen(false)}
+                  className="px-4 py-2 bg-slate-100 rounded-xl text-xs font-bold"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={importing}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-400 text-white rounded-xl text-xs font-bold"
+                >
+                  {importing ? 'Meng-import...' : 'Proses Import'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Modal Edit Barang */}
       {editItem && (
         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white p-6 rounded-2xl w-full max-w-md shadow-2xl">
+          <div className="bg-white p-6 rounded-2xl w-full max-w-lg shadow-2xl max-h-[90vh] overflow-y-auto">
             <h2 className="font-bold text-slate-800 mb-4">Edit Data Barang</h2>
             <form onSubmit={handleUpdateBarang} className="space-y-3 text-sm">
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">Nama Barang</label>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  {editForm.kategori === 'BARANG SAB' ? 'Material Description' : 'Nama Barang'}
+                </label>
                 <input
                   required
                   value={editForm.nama}
@@ -720,7 +1108,9 @@ export default function AdminTable() {
               </div>
 
               <div>
-                <label className="block text-xs font-bold text-slate-600 mb-1">ID Barang</label>
+                <label className="block text-xs font-bold text-slate-600 mb-1">
+                  {editForm.kategori === 'BARANG SAB' ? 'Material' : 'ID Barang'}
+                </label>
                 <input
                   required
                   value={editForm.idBarang}
@@ -741,29 +1131,122 @@ export default function AdminTable() {
                   <option>Barang Habis Pakai</option>
                   <option>Spare Part / Suku Cadang</option>
                   <option>Alat Kerja</option>
+                  <option>BARANG SAB</option>
                 </select>
               </div>
 
-              <div className="flex gap-2">
-                <div className="w-1/2">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">Lokasi Rak</label>
-                  <input
-                    required
-                    value={editForm.lokasi}
-                    className="w-full border p-2.5 rounded-xl"
-                    onChange={(e) => setEditForm({ ...editForm, lokasi: e.target.value })}
-                  />
+              {editForm.kategori === 'BARANG SAB' ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">SL</label>
+                      <input
+                        value={editForm.sl}
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) => setEditForm({ ...editForm, sl: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">BUn</label>
+                      <input
+                        required
+                        value={editForm.satuan}
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setEditForm({ ...editForm, satuan: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">
+                        Value Unrestricted
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={editForm.valueUnrestricted}
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) =>
+                          setEditForm({
+                            ...editForm,
+                            valueUnrestricted: Number(e.target.value),
+                          })
+                        }
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">Crcy</label>
+                      <input
+                        value={editForm.crcy}
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setEditForm({ ...editForm, crcy: e.target.value })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-4 gap-2">
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">SLoc</label>
+                      <input
+                        value={editForm.sloc}
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setEditForm({ ...editForm, sloc: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">Plnt</label>
+                      <input
+                        value={editForm.plnt}
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setEditForm({ ...editForm, plnt: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">MTyp</label>
+                      <input
+                        value={editForm.mtyp}
+                        className="w-full border p-2 rounded-xl uppercase"
+                        onChange={(e) => setEditForm({ ...editForm, mtyp: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-600 mb-1">
+                        Transit/Trf
+                      </label>
+                      <input
+                        type="number"
+                        value={editForm.transitTransf}
+                        className="w-full border p-2 rounded-xl"
+                        onChange={(e) =>
+                          setEditForm({ ...editForm, transitTransf: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="flex gap-2">
+                  <div className="w-1/2">
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Lokasi Rak</label>
+                    <input
+                      required
+                      value={editForm.lokasi}
+                      className="w-full border p-2.5 rounded-xl"
+                      onChange={(e) => setEditForm({ ...editForm, lokasi: e.target.value })}
+                    />
+                  </div>
+                  <div className="w-1/2">
+                    <label className="block text-xs font-bold text-slate-600 mb-1">Satuan</label>
+                    <input
+                      required
+                      value={editForm.satuan}
+                      className="w-full border p-2.5 rounded-xl uppercase"
+                      onChange={(e) => setEditForm({ ...editForm, satuan: e.target.value })}
+                    />
+                  </div>
                 </div>
-                <div className="w-1/2">
-                  <label className="block text-xs font-bold text-slate-600 mb-1">Satuan</label>
-                  <input
-                    required
-                    value={editForm.satuan}
-                    className="w-full border p-2.5 rounded-xl uppercase"
-                    onChange={(e) => setEditForm({ ...editForm, satuan: e.target.value })}
-                  />
-                </div>
-              </div>
+              )}
 
               <div className="flex justify-end gap-2 mt-4 pt-2">
                 <button
